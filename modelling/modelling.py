@@ -1,57 +1,79 @@
-from model.randomforest import RandomForest
-from sklearn.preprocessing import LabelEncoder
-from Config import Config
+"""Chained multi-stage classification (y2 -> y3 -> y4) with honest evaluation.
+
+Each stage is scored on tickets the models have NOT seen during training,
+using stratified k-fold cross-validation (the dataset is small, so a single
+80/20 split would give very noisy scores).
+
+Chaining:
+  * Training: stage 2 gets the TRUE y2 as an extra feature, stage 3 gets the TRUE y2 and y3.
+  * Testing:  stage 2 gets the PREDICTED y2, stage 3 gets the PREDICTED y2 and y3,
+              exactly as it would work on a new ticket.
+"""
 import numpy as np
+import pandas as pd
+from sklearn.dummy import DummyClassifier
+from sklearn.metrics import accuracy_score, f1_score
+from sklearn.model_selection import StratifiedKFold
+
+from model.randomforest import RandomForest
+
+STAGES = [("y2", "Intent"), ("y3", "Tone"), ("y4", "Resolution")]
+N_SPLITS = 5
+
+
+def _encode(labels, classes):
+    """Map label strings to integer codes using a fixed class list (unseen -> -1)."""
+    lookup = {c: i for i, c in enumerate(classes)}
+    return np.array([lookup.get(v, -1) for v in labels]).reshape(-1, 1)
+
 
 def model_predict(data, df, name):
-    # Printing header for current y1 group (AppGallery & Games)
     print(f"\n=== {name.upper()} ===")
+    df = df.reset_index(drop=True)
+    X = data.get_embeddings()
 
-    # Dropping any records missing labels y2, y3, or y4
-    df = df.dropna(subset=['y2', 'y3', 'y4']).reset_index(drop=True)
+    # Stratify the folds on y2; drop the few tickets whose y2 class is too rare to split
+    counts = df["y2"].value_counts()
+    keep = df["y2"].map(counts).ge(N_SPLITS).to_numpy()
+    df, X = df[keep].reset_index(drop=True), X[keep]
 
-    # Getting raw TF-IDF embeddings from the Data object
-    X_raw = data.get_embeddings()
+    preds = {col: np.empty(len(df), dtype=object) for col, _ in STAGES}
+    base_preds = {col: np.empty(len(df), dtype=object) for col, _ in STAGES}
+    skf = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=0)
 
-    # Stage 1: Predict y2 (Intent)
-    Config.CLASS_COL = 'y2'  # Set current classification target
-    y2 = df['y2']            # Ground-truth for stage 1
-    model_y2 = RandomForest("RandomForest_y2", X_raw, y2)  # Initialize model
-    print(f"\n  {model_y2.model_name}")                    # Print model name
-    model_y2.train(X_raw, y2)                              # Train on embeddings
-    y2_pred = model_y2.predict(X_raw)                      # Predict y2
-    df['pred_y2'] = y2_pred                                # Save predictions
-    print("\nStage 1 - y2 (Intent) Results:")              # Display results
-    model_y2.print_results(y2)
+    for train_idx, test_idx in skf.split(X, df["y2"]):
+        X_tr, X_te = X[train_idx], X[test_idx]
+        for col, _ in STAGES:
+            y_tr = df[col].to_numpy()[train_idx]
+            model = RandomForest(f"RandomForest_{col}", X_tr, y_tr)
+            model.train(X_tr, y_tr)
+            p = model.predict(X_te)
+            preds[col][test_idx] = p
 
-    # Stage 2: Predict y3 (Tone)
-    Config.CLASS_COL = 'y3'
-    le_y2 = LabelEncoder()                                 # Encode predicted y2
-    y2_encoded = le_y2.fit_transform(df['pred_y2']).reshape(-1, 1)
-    X_with_y2 = np.concatenate((X_raw, y2_encoded), axis=1)  # Add y2 as feature
-    y3 = df['y3']
-    model_y3 = RandomForest("RandomForest_y3", X_with_y2, y3)
-    print(f"\n  {model_y3.model_name}")
-    model_y3.train(X_with_y2, y3)
-    y3_pred = model_y3.predict(X_with_y2)
-    df['pred_y3'] = y3_pred
-    print("\nStage 2 - y3 (Tone) Results:")
-    model_y3.print_results(y3)
+            dummy = DummyClassifier(strategy="most_frequent").fit(X_tr, y_tr)
+            base_preds[col][test_idx] = dummy.predict(X_te)
 
-    # Stage 3: Predict y4 (Resolution)
-    Config.CLASS_COL = 'y4'
-    le_y3 = LabelEncoder()                                 # Encode predicted y3
-    y3_encoded = le_y3.fit_transform(df['pred_y3']).reshape(-1, 1)
-    X_with_y2_y3 = np.concatenate((X_with_y2, y3_encoded), axis=1)  # Add y3
-    y4 = df['y4']
-    model_y4 = RandomForest("RandomForest_y4", X_with_y2_y3, y4)
-    print(f"\n  {model_y4.model_name}")
-    model_y4.train(X_with_y2_y3, y4)
-    y4_pred = model_y4.predict(X_with_y2_y3)
-    df['pred_y4'] = y4_pred
-    print("\nStage 3 - y4 (Resolution) Results:")
-    model_y4.print_results(y4)
+            # Add this stage's label as a feature for the next stage
+            classes = sorted(set(y_tr))
+            X_tr = np.hstack([X_tr, _encode(y_tr, classes)])
+            X_te = np.hstack([X_te, _encode(p, classes)])
 
-    # Saving final predictions to CSV
-    df.to_csv(f"predictions_{name}.csv", index=False)
-    print(f"\nSaved: predictions_{name}.csv")
+    rows = []
+    for col, label in STAGES:
+        y_true = df[col].to_numpy()
+        rows.append({
+            "Stage": f"{col} ({label})",
+            "Accuracy": accuracy_score(y_true, preds[col]),
+            "Macro F1": f1_score(y_true, preds[col], average="macro", zero_division=0),
+            "Baseline accuracy": accuracy_score(y_true, base_preds[col]),
+        })
+        df[f"pred_{col}"] = preds[col]
+
+    results = pd.DataFrame(rows)
+    print(f"{N_SPLITS}-fold cross-validated results on {len(df)} tickets:")
+    print(results.to_string(index=False, float_format="%.2f"))
+
+    safe_name = name.strip().replace("&", "and").replace(" ", "_")
+    df.to_csv(f"predictions_{safe_name}.csv", index=False)
+    print(f"Saved: predictions_{safe_name}.csv")
+    return results
