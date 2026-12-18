@@ -12,7 +12,7 @@ based on combined textual information from `Ticket Summary` and `Interaction con
 
 ## Data Preparation
 
-1. Place the following CSV files in the root directory:
+1. Place the following CSV files in the `data/` folder:
    - `AppGallery.csv`
    - `Purchasing.csv`
 
@@ -36,42 +36,54 @@ based on combined textual information from `Ticket Summary` and `Interaction con
 
 ---
 
-##  Data Initialization
+## Modelling Pipeline (chained)
 
-1. Use the `Data` class to:
-   - Filter labels (y2, y3, y4) to keep only those with **at least 3 samples**
-   - Perform **stratified train-test splitting** for balanced class representation
+Each ticket group (`AppGallery & Games`, `In-App Purchase`) is modelled separately with three Random Forest classifiers in a chain:
+
+1. **Stage 1** predicts `y2` (Intent) from the TF-IDF features.
+2. **Stage 2** predicts `y3` (Tone) from the TF-IDF features plus `y2`.
+3. **Stage 3** predicts `y4` (Resolution) from the TF-IDF features plus `y2` and `y3`.
+
+During training, each stage receives the true labels of the earlier stages. During testing, it receives the earlier stages' **predictions**, as it would for a new ticket.
 
 ---
 
-##  Modeling Pipeline
+## Evaluation
 
-###  Stage 1: Predict `y2` (Intent)
-- Train a Random Forest classifier on the original embedding matrix.
-- Generate predictions and store as `pred_y2`.
-- Print a classification report.
+- **Stratified 5-fold cross-validation** (stratified on `y2`): every ticket is predicted by models that never saw it during training.
+- Metrics: **accuracy** and **macro F1**. Macro F1 treats every class equally, which matters because the classes are very imbalanced.
+- **Baseline:** a model that always predicts the most frequent class. A useful model should beat it.
 
-###  Stage 2: Predict `y3` (Tone)
-- Encode `pred_y2` using `LabelEncoder` and concatenate to embeddings.
-- Train a new model on `[X + pred_y2]`.
-- Store predictions as `pred_y3`.
-- Print classification report.
+## Results
 
-###  Stage 3: Predict `y4` (Resolution)
-- Encode `pred_y3` and concatenate to the matrix.
-- Train the final model on `[X + pred_y2 + pred_y3]`.
-- Save predictions as `pred_y4`.
-- Print classification results.
+| Group | Stage | Accuracy | Macro F1 | Baseline accuracy |
+|---|---|---|---|---|
+| AppGallery & Games (87 tickets) | y2 – Intent | 0.84 | 0.72 | 0.78 |
+| | y3 – Tone | 0.61 | 0.57 | 0.30 |
+| | y4 – Resolution | 0.52 | 0.33 | 0.22 |
+| In-App Purchase (76 tickets) | y2 – Intent | 0.96 | 0.91 | 0.87 |
+| | y3 – Tone | 0.91 | 0.66 | 0.75 |
+| | y4 – Resolution | 0.84 | 0.60 | 0.68 |
+
+**Key takeaways**
+- The model beats the baseline at every stage, most clearly for `y3` and `y4` in AppGallery & Games (about 2× the baseline accuracy).
+- Accuracy drops at each stage because there are more classes and errors from earlier stages carry forward.
+- Macro F1 is much lower than accuracy for `y4` because many resolution classes have only 1–5 tickets. More data, or merging rare classes, would help most.
 
 ---
 
 ## Output
 
-- Final predictions will be saved in:
-  - `predictions_AppGallery.csv`
-  - `predictions_Purchasing.csv`
+Predictions are saved to `predictions_AppGallery_and_Games.csv` and `predictions_In-App_Purchase.csv`. Each file contains the original data plus `pred_y2`, `pred_y3` and `pred_y4`.
 
-Each file will contain original data and predictions for `y2`, `y3`, and `y4`.
+---
+
+## How to run
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
 
 ---
 
@@ -82,10 +94,3 @@ Each file will contain original data and predictions for `y2`, `y3`, and `y4`.
   - Classification targets (e.g., `CLASS_COL`)
 
 ---
-
-## Dependencies
-
-Ensure the following Python libraries are installed:
-
-```bash
-pip install pandas numpy scikit-learn
