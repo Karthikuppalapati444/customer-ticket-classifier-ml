@@ -13,6 +13,7 @@ class RandomForest(BaseModel):
         self.mdl = RandomForestClassifier(
             n_estimators=1000,
             random_state=0,
+            n_jobs=-1,
             class_weight='balanced_subsample'
         )
         self.predictions = None
@@ -33,3 +34,4 @@ class RandomForest(BaseModel):
     def data_transform(self):
         # Required by BaseModel abstract class
         pass
+
